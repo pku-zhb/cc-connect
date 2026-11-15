@@ -51,7 +51,7 @@ func TestCUJ_I12_MuseThoughtDeltasAcrossFollowups(t *testing.T) {
 			t.Fatalf("turn %d missing or duplicated final: %v", turn, sent)
 		}
 		progress := sent[len(sent)-2]
-		if progress != "PROGRESS: 💭 Checking sources.\n\n💭 Checking methodology.\n\n💭 Comparing results." || strings.Contains(progress, final) {
+		if progress != "PROGRESS: 💭 Checking sources.\n💭 Checking methodology.\n💭 Comparing results." || strings.Contains(progress, final) {
 			t.Fatalf("turn %d has broken thought stream: %q", turn, progress)
 		}
 	}

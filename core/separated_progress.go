@@ -26,7 +26,8 @@ type separatedProgress struct {
 }
 
 func (s *separatedProgress) append(text string) {
-	if strings.TrimSpace(text) == "" {
+	text = strings.TrimSpace(text)
+	if text == "" {
 		return
 	}
 	s.entries = append(s.entries, truncateIf(text, 4000))
@@ -34,10 +35,14 @@ func (s *separatedProgress) append(text string) {
 		s.entries = s.entries[1:]
 	}
 }
-func (s *separatedProgress) render() string { return strings.Join(s.entries, "\n\n") }
+
+func (s *separatedProgress) render() string {
+	return normalizeProgress(strings.Join(s.entries, "\n"))
+}
+
 func (s *separatedProgress) promote(show bool) {
 	if show && strings.TrimSpace(s.pending.String()) != "" {
-		s.append("💭 " + truncateIf(s.pending.String(), 3500))
+		s.append("💭 " + strings.TrimSpace(truncateIf(s.pending.String(), 3500)))
 	}
 	s.pending.Reset()
 }
@@ -47,12 +52,15 @@ func (s *separatedProgress) promote(show bool) {
 // entries use, so all bots present process the same way.
 func processEntry(text string) string {
 	lines := strings.Split(strings.TrimSpace(text), "\n")
-	for i, line := range lines {
-		if strings.TrimSpace(line) != "" {
-			lines[i] = "💭 " + line
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
 		}
+		out = append(out, "💭 "+line)
 	}
-	return strings.Join(lines, "\n")
+	return strings.Join(out, "\n")
 }
 
 // promoteProcess moves buffered narration into the progress entries in
@@ -72,12 +80,114 @@ func (s *separatedProgress) promoteProcess() {
 // duplicate markers or leave a later summary without its thinking marker.
 func renderThoughtParagraphs(text string) string {
 	parts := strings.Split(text, "\n\n")
-	for i, part := range parts {
-		if strings.TrimSpace(part) != "" {
-			parts[i] = "💭 " + part
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		out = append(out, "💭 "+part)
+	}
+	return strings.Join(out, "\n")
+}
+
+// progressMarkers are the prefixes used for interim progress stages.
+// Final answer text is not passed through normalizeProgress.
+var progressMarkers = []string{"💭", "🔧", "🧾", "❌"}
+
+func progressMarker(line string) string {
+	line = strings.TrimSpace(line)
+	for _, marker := range progressMarkers {
+		if line == marker || strings.HasPrefix(line, marker) {
+			return marker
 		}
 	}
-	return strings.Join(parts, "\n\n")
+	return ""
+}
+
+func isFenceLine(line string) bool {
+	return strings.HasPrefix(strings.TrimSpace(line), "```")
+}
+
+// normalizeProgress makes each thinking/tool stage one compact line: the
+// emoji sits on the same line as its content, leading indentation is
+// stripped, and blank lines around stages are removed. Fenced code is
+// left intact so tool output is not flattened.
+func normalizeProgress(text string) string {
+	text = strings.TrimSpace(strings.ReplaceAll(text, "\r\n", "\n"))
+	if text == "" {
+		return ""
+	}
+	lines := strings.Split(text, "\n")
+	out := make([]string, 0, len(lines))
+	inFence := false
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		if inFence {
+			out = append(out, line)
+			if isFenceLine(line) {
+				inFence = false
+			}
+			continue
+		}
+		if isFenceLine(line) {
+			inFence = true
+			out = append(out, strings.TrimRight(line, " \t"))
+			continue
+		}
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		marker := progressMarker(trimmed)
+		if marker == "" {
+			out = append(out, trimmed)
+			continue
+		}
+		rest := strings.TrimSpace(strings.TrimPrefix(trimmed, marker))
+		if marker == "💭" {
+			parts := make([]string, 0, 4)
+			if rest != "" {
+				parts = append(parts, rest)
+			}
+			for i+1 < len(lines) && !isFenceLine(lines[i+1]) && progressMarker(strings.TrimSpace(lines[i+1])) == "" {
+				i++
+				if next := strings.TrimSpace(lines[i]); next != "" {
+					parts = append(parts, next)
+				}
+			}
+			if len(parts) == 0 {
+				out = append(out, marker)
+			} else {
+				out = append(out, marker+" "+strings.Join(parts, " "))
+			}
+			continue
+		}
+		if rest == "" {
+			for i+1 < len(lines) && !isFenceLine(lines[i+1]) && progressMarker(strings.TrimSpace(lines[i+1])) == "" {
+				i++
+				if next := strings.TrimSpace(lines[i]); next != "" {
+					rest = next
+					break
+				}
+			}
+		}
+		if rest == "" {
+			out = append(out, marker)
+		} else {
+			out = append(out, marker+" "+rest)
+		}
+		for i+1 < len(lines) {
+			if isFenceLine(lines[i+1]) || progressMarker(strings.TrimSpace(lines[i+1])) != "" {
+				break
+			}
+			i++
+			if next := strings.TrimSpace(lines[i]); next != "" {
+				out = append(out, next)
+			}
+		}
+	}
+	return strings.Join(out, "\n")
 }
 
 func (s *separatedProgress) observe(event Event, display DisplayCfg) bool {
@@ -119,7 +229,7 @@ func (s *separatedProgress) observe(event Event, display DisplayCfg) bool {
 				s.thinkingText = truncateIf(text, 4000)
 				text = renderThoughtParagraphs(s.thinkingText)
 			} else {
-				text = "💭 " + text
+				text = renderThoughtParagraphs(text)
 			}
 			if continuation {
 				last := len(s.entries) - 1

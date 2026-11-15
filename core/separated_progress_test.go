@@ -117,7 +117,7 @@ func TestSeparatedProgress_ProcessMessagesShowsNarrationOnly(t *testing.T) {
 	} {
 		s.observe(e, display)
 	}
-	want := "💭 First step\n\n💭 Second step\n💭 with detail"
+	want := "💭 First step\n💭 Second step\n💭 with detail"
 	if got := s.render(); got != want {
 		t.Fatalf("progress=%q want=%q", got, want)
 	}
@@ -177,7 +177,7 @@ func TestSeparatedProgress_MuseThoughtDeltasContinueWithoutPollutingFinal(t *tes
 		}
 		want := ""
 		if visible {
-			want = "💭 Quantifying per-core bandwidth.\n\n💭 核对延迟。"
+			want = "💭 Quantifying per-core bandwidth.\n💭 核对延迟。"
 		}
 		if got := s.render(); got != want {
 			t.Fatalf("visible=%v progress=%q want=%q", visible, got, want)
@@ -201,7 +201,7 @@ func TestSeparatedProgress_ThoughtDeltaBoundariesPreserveOtherAgents(t *testing.
 	} {
 		s.observe(event, display)
 	}
-	want := "💭 First thought.\n\n💭 Second thought.\n\n💭 After tool.\n\n💭 Codex or OpenCode summary."
+	want := "💭 First thought.\n💭 Second thought.\n💭 After tool.\n💭 Codex or OpenCode summary."
 	if s.render() != want || s.answer("") != "Final answer." {
 		t.Fatalf("progress=%q final=%q", s.render(), s.answer(""))
 	}
@@ -218,12 +218,50 @@ func TestSeparatedProgress_ThoughtParagraphEmojiIsIndependentOfChunkBoundaries(t
 		for _, part := range parts {
 			s.observe(Event{Type: EventThinking, Content: part, Metadata: map[string]any{"thinking_delta": true}}, DisplayCfg{ThinkingMessages: true})
 		}
-		want := "💭 First summary.\n\n💭 Second summary."
+		want := "💭 First summary.\n💭 Second summary."
 		if got := strings.TrimRight(s.render(), "\n"); got != want {
 			t.Fatalf("chunks=%q progress=%q want=%q", parts, got, want)
 		}
 		if strings.Count(s.render(), "💭") != 2 {
 			t.Fatalf("empty or duplicate marker for chunks=%q: %q", parts, s.render())
 		}
+	}
+}
+
+func TestNormalizeProgress_CompactsRealAgyThinkingStages(t *testing.T) {
+	// Samples match Carbon Slack progress: trailing blank lines between
+	// stages, and a thought_balloon left alone on its line with indented
+	// content beneath it.
+	input := "💭 Checking Obsidian vault name to ensure it matches the target.\n\n\n\n\n\n\n\n💭 Obsidian is running, and the vault is confirmed.\n\n\n\n\n\n\n\n💭 The `eval` environment supports await.\n💭 Checking for unexpected files.\n💭 The bounding rectangle calculation is suspect.\n💭\n    Examining the bounding box coordinates, specifically `leg.top`.\nThe initial hypothesis points to legend wrapping.\n\n"
+	want := "💭 Checking Obsidian vault name to ensure it matches the target.\n💭 Obsidian is running, and the vault is confirmed.\n💭 The `eval` environment supports await.\n💭 Checking for unexpected files.\n💭 The bounding rectangle calculation is suspect.\n💭 Examining the bounding box coordinates, specifically `leg.top`. The initial hypothesis points to legend wrapping."
+	if got := normalizeProgress(input); got != want {
+		t.Fatalf("progress=%q want=%q", got, want)
+	}
+	if got := normalizeProgress(want); got != want {
+		t.Fatalf("normalizeProgress is not idempotent: %q", got)
+	}
+}
+
+func TestNormalizeProgress_PreservesToolCodeFencesAndJoinsToolMarker(t *testing.T) {
+	input := "🔧\n\n**Bash**\n\n```\nls -la /tmp\n\necho done\n```\n\n💭\n  Next I will inspect the output.\n"
+	want := "🔧 **Bash**\n```\nls -la /tmp\n\necho done\n```\n💭 Next I will inspect the output."
+	if got := normalizeProgress(input); got != want {
+		t.Fatalf("progress=%q want=%q", got, want)
+	}
+}
+
+func TestSeparatedProgress_TrimsLeadingNewlinesOnThoughtChunks(t *testing.T) {
+	var s separatedProgress
+	display := DisplayCfg{ThinkingMessages: true}
+	for _, text := range []string{
+		"Checking the vault.\n\n\n\n\n\n",
+		"\nExamining the bounding box coordinates.",
+		"\n\nThe article's author and date metadata confirm it.",
+	} {
+		s.observe(Event{Type: EventThinking, Content: text, Metadata: map[string]any{"thinking_delta": true, "thinking_id": "new-" + text[:6]}}, display)
+	}
+	want := "💭 Checking the vault.\n💭 Examining the bounding box coordinates.\n💭 The article's author and date metadata confirm it."
+	if got := s.render(); got != want {
+		t.Fatalf("progress=%q want=%q", got, want)
 	}
 }
