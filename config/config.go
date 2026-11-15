@@ -100,6 +100,7 @@ type Config struct {
 	Speech             SpeechConfig            `toml:"speech"`
 	TTS                TTSConfig               `toml:"tts"`
 	Display            DisplayConfig           `toml:"display"`
+	ProgressTranslate  ProgressTranslateConfig `toml:"progress_translate"`  // optional translation of interim thinking lines
 	StreamPreview      StreamPreviewConfig     `toml:"stream_preview"`      // real-time streaming preview
 	InstantReply       InstantReplyConfig      `toml:"instant_reply"`       // immediate confirmation reply
 	RateLimit          RateLimitConfig         `toml:"rate_limit"`          // per-session rate limiting
@@ -204,6 +205,21 @@ type DisplayConfig struct {
 	ReplyFooter          *bool   `toml:"reply_footer"`           // whether Codex-like footer is shown; default true
 	HideAgentFooter      *bool   `toml:"hide_agent_footer"`      // strip agent-emitted model/token footer lines; default false
 	ProcessMessages      *bool   `toml:"process_messages"`       // separated progress shows interim narration only (process mode); default false
+}
+
+// ProgressTranslateConfig optionally translates interim thinking/progress
+// lines (💭) before they are posted. Off by default. The API key is read
+// from the process environment (typically injected by bw-runtime).
+type ProgressTranslateConfig struct {
+	Enabled          bool     `toml:"enabled"`
+	BaseURL          string   `toml:"base_url"`           // default https://api.siliconflow.cn/v1
+	Model            string   `toml:"model"`              // default deepseek-ai/DeepSeek-V4.1-Flash
+	APIKeyEnv        string   `toml:"api_key_env"`        // default SILICONFLOW_API_KEY
+	TimeoutSeconds   int      `toml:"timeout_seconds"`    // per-attempt HTTP timeout; default 120
+	MaxRetries       int      `toml:"max_retries"`        // default 5
+	RetryBaseSeconds float64  `toml:"retry_base_seconds"` // default 1.5
+	RetryMaxSeconds  float64  `toml:"retry_max_seconds"`  // default 30
+	Temperature      *float64 `toml:"temperature"`        // default 0.3
 }
 
 // StreamPreviewConfig controls real-time streaming preview in IM.

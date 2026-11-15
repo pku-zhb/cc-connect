@@ -51,6 +51,7 @@ type Platform struct {
 	selfUserID       string
 	sessionScope     string // "user" (default) | "channel" | "thread"
 	separateFinal    bool
+	translator       core.ProgressTranslator
 	renderer         *messageRenderer
 	client           *slack.Client
 	socket           *socketmode.Client
@@ -103,6 +104,12 @@ func New(opts map[string]any) (core.Platform, error) {
 		separateFinal:    separateFinal,
 		channelNameCache: make(map[string]string),
 	}, nil
+}
+
+// SetProgressTranslator attaches a translator used for interim progress
+// messages on separated cards. Final answers are not passed through it.
+func (p *Platform) SetProgressTranslator(translator core.ProgressTranslator) {
+	p.translator = translator
 }
 
 // normalizeSessionScope resolves the configured session_scope option to one of

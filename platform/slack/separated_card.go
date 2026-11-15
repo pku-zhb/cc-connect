@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 
 	"github.com/chenhg5/cc-connect/core"
@@ -13,6 +14,7 @@ import (
 // Progress delivery is best-effort and cannot suppress or duplicate an answer.
 type separatedCard struct {
 	*slackStreamingCard
+	translator  core.ProgressTranslator
 	finalMu     sync.Mutex
 	progress    string
 	closed      bool
@@ -28,7 +30,10 @@ func (c *separatedCard) UpdateProgress(ctx context.Context, content string) erro
 		return nil
 	}
 	c.progress = content
-	return c.slackStreamingCard.Update(ctx, content)
+	if c.throttled() {
+		return nil
+	}
+	return c.slackStreamingCard.Update(ctx, c.translateProgress(ctx, content))
 }
 func (c *separatedCard) stopProgress(ctx context.Context, completed bool) {
 	if c.closed {
@@ -40,9 +45,9 @@ func (c *separatedCard) stopProgress(ctx context.Context, completed bool) {
 	if c.ts == "" {
 		return
 	}
-	content := c.progress
+	content := c.translateProgress(ctx, c.progress)
 	if !completed {
-		content = "❌\n\n" + content
+		content = "❌\n" + content
 	}
 	// Never post a second progress message during cleanup.
 	if err := c.renderer.update(ctx, c.client, c.channel, c.ts, content); err != nil {
@@ -81,6 +86,13 @@ func (c *separatedCard) FinalizeAnswer(ctx context.Context, progress, answer str
 	}
 	c.finalized = true
 	return nil
+}
+
+func (c *separatedCard) translateProgress(ctx context.Context, content string) string {
+	if c.translator == nil || strings.TrimSpace(content) == "" {
+		return content
+	}
+	return c.translator.Apply(ctx, content)
 }
 
 var _ core.SeparatedStreamingCard = (*separatedCard)(nil)

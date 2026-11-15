@@ -394,6 +394,7 @@ func main() {
 			}
 			platforms = append(platforms, p)
 		}
+		attachProgressTranslator(platforms, cfg)
 
 		workDir, _ := proj.Agent.Options["work_dir"].(string)
 		projectState := core.NewProjectStateStore(projectStatePath(cfg.DataDir, proj.Name))
@@ -2116,4 +2117,47 @@ func derefInt(v *int) int {
 		return 0
 	}
 	return *v
+}
+
+func attachProgressTranslator(platforms []core.Platform, cfg *config.Config) {
+	if cfg == nil || !cfg.ProgressTranslate.Enabled {
+		return
+	}
+	pt := cfg.ProgressTranslate
+	translateCfg := core.ProgressTranslateCfg{Enabled: true, BaseURL: pt.BaseURL, Model: pt.Model, APIKeyEnv: pt.APIKeyEnv}
+	if pt.TimeoutSeconds > 0 {
+		translateCfg.Timeout = time.Duration(pt.TimeoutSeconds) * time.Second
+	}
+	if pt.MaxRetries > 0 {
+		translateCfg.MaxRetries = pt.MaxRetries
+	}
+	if pt.RetryBaseSeconds > 0 {
+		translateCfg.RetryBase = time.Duration(pt.RetryBaseSeconds * float64(time.Second))
+	}
+	if pt.RetryMaxSeconds > 0 {
+		translateCfg.RetryMax = time.Duration(pt.RetryMaxSeconds * float64(time.Second))
+	}
+	if pt.Temperature != nil {
+		translateCfg.Temperature = *pt.Temperature
+	}
+	translator := core.NewProgressTranslator(translateCfg)
+	if translator == nil {
+		return
+	}
+	attached := 0
+	for _, p := range platforms {
+		if setter, ok := p.(core.ProgressTranslationSetter); ok {
+			setter.SetProgressTranslator(translator)
+			attached++
+		}
+	}
+	if attached == 0 {
+		slog.Warn("progress_translate is enabled but no platform accepts a translator")
+		return
+	}
+	model := pt.Model
+	if model == "" {
+		model = "deepseek-ai/DeepSeek-V4.1-Flash"
+	}
+	slog.Info("progress translation enabled", "model", model, "platforms", attached)
 }

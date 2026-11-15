@@ -2376,3 +2376,19 @@ app_secret = "your-feishu-app-secret"
 # device_name = "cc-connect"           # 设备名称（可选）
 # device_uuid = ""                     # 设备UUID（可选，留空自动生成）
 # allow_from = "*"                     # optional; set to trusted chat/session IDs in production
+
+# =============================================================================
+# Optional: translate interim 💭 thinking lines
+# 可选：把中间思考/进度翻译成中文
+# =============================================================================
+# Off by default. Enable on a single bridge (for example agy-slack) and inject
+# SILICONFLOW_API_KEY via bw-runtime from Bitwarden item SiliconFlow (api_key).
+# This does not rewrite final answers.
+#
+# [progress_translate]
+# enabled = false
+# base_url = "https://api.siliconflow.cn/v1"
+# model = "deepseek-ai/DeepSeek-V4.1-Flash"
+# api_key_env = "SILICONFLOW_API_KEY"
+# timeout_seconds = 120
+# max_retries = 5

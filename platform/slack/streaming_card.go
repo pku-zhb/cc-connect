@@ -57,7 +57,7 @@ func (p *Platform) CreateStreamingCard(ctx context.Context, rctx any) (core.Stre
 	}
 	card := &slackStreamingCard{client: p.client, renderer: p.renderer, channel: rc.channel, threadTS: rc.timestamp}
 	if p.separateFinal {
-		return &separatedCard{slackStreamingCard: card}, nil
+		return &separatedCard{slackStreamingCard: card, translator: p.translator}, nil
 	}
 	return card, nil
 }
@@ -171,6 +171,12 @@ func (c *slackStreamingCard) Failed() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.failed
+}
+
+func (c *slackStreamingCard) throttled() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.ts != "" && time.Since(c.lastUpdate) < cardUpdateMinInterval
 }
 
 var _ core.StreamingCardPlatform = (*Platform)(nil)
