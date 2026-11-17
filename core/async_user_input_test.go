@@ -213,3 +213,28 @@ func TestAsyncUserInput_MultipleQuestionsAndRetryAfterFailure(t *testing.T) {
 		t.Fatalf("answers = %v", s.steered)
 	}
 }
+
+// A steered answer continues the running turn, so the event loop must be told
+// to move its progress output below the answer; a failed or idle (not steered)
+// answer must leave no stale anchor behind.
+func TestAsyncUserInput_SteeredAnswerReanchorsProgress(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	s := &asyncInputSession{events: make(chan Event, 16), active: true}
+	e := NewEngine("test", &controllableAgent{nextSession: s}, []Platform{p}, "", LangEnglish)
+	state := &interactiveState{agentSession: s, platform: p}
+	key := "plain:user"
+	e.interactiveStates[key] = state
+	e.showAsyncUserInput(state, p, "ctx", Event{RequestID: "q", Questions: []UserQuestion{{Question: "Which?"}}})
+	e.handleAsyncUserInput(p, &Message{SessionKey: key, MessageID: "m-answer", ReplyCtx: "ctx-answer"}, "A", key, e.sessions)
+	anchor, ok := state.popLatestBoundaryAnchor()
+	if !ok || anchor.replyCtx != "ctx-answer" || anchor.messageID != "m-answer" {
+		t.Fatalf("anchor = %+v, %v; want the answer message", anchor, ok)
+	}
+
+	s.err = errors.New("temporary failure")
+	e.showAsyncUserInput(state, p, "ctx", Event{RequestID: "q2", Questions: []UserQuestion{{Question: "Again?"}}})
+	e.handleAsyncUserInput(p, &Message{SessionKey: key, MessageID: "m2", ReplyCtx: "ctx2"}, "B", key, e.sessions)
+	if _, ok := state.popLatestBoundaryAnchor(); ok {
+		t.Fatal("failed steer left a stale boundary anchor")
+	}
+}

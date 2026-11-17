@@ -101,7 +101,11 @@ func (r *messageRenderer) post(ctx context.Context, client *slack.Client, channe
 		if thread != "" {
 			opts = append(opts, slack.MsgOptionPostMessageParameters(slack.PostMessageParameters{ThreadTimestamp: thread}))
 		}
-		_, ts, err := client.PostMessageContext(ctx, channel, opts...)
+		var ts string
+		err := withRetry(ctx, "chat.postMessage", notSentError, func() (err error) {
+			_, ts, err = client.PostMessageContext(ctx, channel, opts...)
+			return err
+		})
 		return ts, err
 	}
 	ts, err := send()
@@ -112,8 +116,10 @@ func (r *messageRenderer) post(ctx context.Context, client *slack.Client, channe
 }
 func (r *messageRenderer) update(ctx context.Context, client *slack.Client, channel, ts, content string) error {
 	send := func() error {
-		_, _, _, err := client.UpdateMessageContext(ctx, channel, ts, r.options(content, true)...)
-		return err
+		return withRetry(ctx, "chat.update", transientError, func() error {
+			_, _, _, err := client.UpdateMessageContext(ctx, channel, ts, r.options(content, true)...)
+			return err
+		})
 	}
 	err := send()
 	if r.fallback(err) {

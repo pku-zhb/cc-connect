@@ -85,7 +85,16 @@ func (e *Engine) handleAsyncUserInput(p Platform, msg *Message, content, key str
 	var err error
 	session := sessions.GetOrCreateActive(msg.SessionKey)
 	if sender, ok := agentSession.(UserInputSteerer); ok {
+		// The answer continues the running turn, so the running event loop
+		// would keep editing the progress message that sits above it. Push a
+		// boundary anchor first (so a fast event cannot slip into the old
+		// message) and the loop seals that message and continues in a new one
+		// below this answer.
+		state.pushBoundaryAnchor(boundaryAnchor{replyCtx: msg.ReplyCtx, messageID: msg.MessageID})
 		steered, err = sender.SteerUserInput(prompt)
+		if err != nil {
+			state.popLatestBoundaryAnchor()
+		}
 	}
 	state.mu.Lock()
 	if err != nil {

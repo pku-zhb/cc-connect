@@ -5746,7 +5746,17 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// above the supplement at its current content, then continue
 			// in a new one anchored below it.
 			if streamCard != nil && !streamCard.Failed() {
-				_ = streamCard.Finalize(e.ctx, buildCardContent(cardThinkingText, cardToolCalls, cardAnswerText.String()))
+				if card, ok := streamCard.(SeparatedStreamingCard); ok {
+					// Separated progress card (Slack): freeze the message above
+					// the supplement as completed and start the next progress
+					// message empty, so it only shows what happens after it.
+					card.StopProgress(e.ctx, true)
+					separated.entries = nil
+					separated.thinkingDelta = false
+					separated.thinkingText = ""
+				} else {
+					_ = streamCard.Finalize(e.ctx, buildCardContent(cardThinkingText, cardToolCalls, cardAnswerText.String()))
+				}
 				streamCard = nil
 			}
 			if streamCard == nil {

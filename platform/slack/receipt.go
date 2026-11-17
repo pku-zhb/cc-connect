@@ -25,9 +25,19 @@ func (r *messageReceipt) acknowledge() {
 	if r.finished || r.added {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	err := r.client.AddReactionContext(ctx, "eyes", r.ref)
+	// Each attempt gets its own deadline so a stalled TLS handshake or slow
+	// response can be retried instead of consuming the whole budget.
+	err := withRetry(ctx, "reactions.add", transientError, func() error {
+		attempt, stop := context.WithTimeout(ctx, 8*time.Second)
+		defer stop()
+		err := r.client.AddReactionContext(attempt, "eyes", r.ref)
+		if err != nil && err.Error() == "already_reacted" {
+			return nil
+		}
+		return err
+	})
 	if err == nil || err.Error() == "already_reacted" {
 		r.added = true
 		return

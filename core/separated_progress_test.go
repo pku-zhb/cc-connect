@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -225,5 +226,119 @@ func TestSeparatedProgress_ThoughtParagraphEmojiIsIndependentOfChunkBoundaries(t
 		if strings.Count(s.render(), "💭") != 2 {
 			t.Fatalf("empty or duplicate marker for chunks=%q: %q", parts, s.render())
 		}
+	}
+}
+
+type reanchorCard struct {
+	separatedRecordingCard
+	mu      sync.Mutex
+	stopped bool
+}
+
+func (c *reanchorCard) UpdateProgress(ctx context.Context, p string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.separatedRecordingCard.UpdateProgress(ctx, p)
+}
+func (c *reanchorCard) StopProgress(_ context.Context, completed bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.stopped = completed
+}
+func (c *reanchorCard) snapshot() (progress string, stopped bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.progress, c.stopped
+}
+
+type reanchorPlatform struct {
+	stubPlatformEngine
+	mu    sync.Mutex
+	cards []*reanchorCard
+}
+
+func (p *reanchorPlatform) CreateStreamingCard(context.Context, any) (StreamingCard, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	c := &reanchorCard{}
+	p.cards = append(p.cards, c)
+	return c, nil
+}
+func (p *reanchorPlatform) card(i int) *reanchorCard {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if i < len(p.cards) {
+		return p.cards[i]
+	}
+	return nil
+}
+
+// After the user replies mid-turn (for example answering a Codex question),
+// the progress that follows must open a NEW message and append to it, instead
+// of editing the earlier progress message above the reply.
+func TestSeparatedDelivery_NewProgressMessageAfterMidTurnReply(t *testing.T) {
+	p := &reanchorPlatform{stubPlatformEngine: stubPlatformEngine{n: "separated"}}
+	agent := &stubAgent{}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+	e.SetDisplayConfig(DisplayCfg{Mode: "full", ThinkingMessages: true})
+	session := e.sessions.GetOrCreateActive("test:thread")
+	as := newControllableSession("test-agent")
+	state := &interactiveState{agentSession: as, agent: agent, platform: p, replyCtx: "ctx"}
+	e.interactiveStates["test:thread"] = state
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		e.processInteractiveEvents(state, session, e.sessions, "test:thread", "msg", time.Now(), nil, nil, "ctx", 0)
+	}()
+	waitFor := func(what string, ok func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if ok() {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s", what)
+	}
+
+	as.events <- Event{Type: EventThinking, Content: "before the reply"}
+	waitFor("first progress", func() bool {
+		c := p.card(0)
+		if c == nil {
+			return false
+		}
+		pr, _ := c.snapshot()
+		return strings.Contains(pr, "before the reply")
+	})
+
+	// The user answers mid-turn: the same anchor push the engine does.
+	state.pushBoundaryAnchor(boundaryAnchor{replyCtx: "ctx-reply", messageID: "m-reply"})
+	as.events <- Event{Type: EventThinking, Content: "after the reply"}
+	waitFor("second progress message", func() bool {
+		c := p.card(1)
+		if c == nil {
+			return false
+		}
+		pr, _ := c.snapshot()
+		return strings.Contains(pr, "after the reply")
+	})
+	as.events <- Event{Type: EventResult, Content: "done", Done: true}
+	<-done
+
+	first, stopped := p.card(0).snapshot()
+	second, _ := p.card(1).snapshot()
+	if strings.Contains(first, "after the reply") {
+		t.Fatalf("old progress message was still edited after the reply: %q", first)
+	}
+	if !stopped {
+		t.Fatal("old progress message was not closed as completed")
+	}
+	if strings.Contains(second, "before the reply") {
+		t.Fatalf("new progress message repeated old entries: %q", second)
+	}
+	if p.card(1).answer != "done" {
+		t.Fatalf("final answer = %q, want it delivered through the new card", p.card(1).answer)
 	}
 }
