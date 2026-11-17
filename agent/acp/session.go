@@ -48,11 +48,6 @@ type acpSession struct {
 	outstanding  int
 	activeTools  map[string]struct{}
 
-	// Subagent follow-up (see subagent_wait.go); guarded by turnMu.
-	subagentWait      bool
-	subagentLaunched  bool
-	subagentFollowUps int
-
 	permMu   sync.Mutex
 	permByID map[string]permState
 
@@ -120,7 +115,6 @@ type acpSessionConfig struct {
 	initialEffort   string
 	initialMode     string // if non-empty, applied via session/set_mode after session/new
 	midTurnInput    string // normalized mid_turn_input mode
-	subagentWait    bool   // follow up turns that launched subagents
 	usageBackend    usageBackend
 	displayName     string
 	callbacks       sessionCallbacks // may be nil
@@ -144,7 +138,6 @@ func newACPSession(ctx context.Context, cfg acpSessionConfig) (*acpSession, erro
 		accountUsageReady: make(chan struct{}),
 		callbacks:         cfg.callbacks,
 		midTurnInput:      cfg.midTurnInput,
-		subagentWait:      cfg.subagentWait,
 		usageBackend:      cfg.usageBackend,
 		command:           cfg.command,
 		extraEnv:          append([]string(nil), cfg.extraEnv...),
@@ -517,7 +510,6 @@ func (s *acpSession) onNotification(method string, params json.RawMessage) {
 	s.cacheToolCallInput(params)
 	s.trackToolActivity(params)
 	toolName := s.resolveToolCallName(params)
-	s.noteSubagentLaunch(sessionUpdateType(params), toolName)
 	sid := s.currentACPSessionID()
 	// Debug log to capture raw session/update JSON for troubleshooting vendor compatibility
 	slog.Debug("acp: session/update", "session_id", sid, "params", string(params))
@@ -786,7 +778,6 @@ func (s *acpSession) runPrompt(prompt string) error {
 	slog.Debug("acp: sending session/prompt", "session_id", sid, "prompt_len", len(prompt))
 	s.promptInFlight.Add(1)
 	res, err := s.tr.call(s.ctx, "session/prompt", params)
-	followUp := err == nil && s.claimSubagentFollowUp()
 	last := s.finishPrompt()
 	if err != nil {
 		s.promptInFlight.Add(-1)
@@ -794,17 +785,8 @@ func (s *acpSession) runPrompt(prompt string) error {
 			slog.Info("acp: superseded session/prompt ended with error", "session_id", sid, "error", err)
 			return nil
 		}
-		s.resetSubagentFollowUps()
 		s.emit(core.Event{Type: core.EventError, Error: err})
 		return fmt.Errorf("acp: session/prompt: %w", err)
-	}
-	if followUp {
-		// Keep promptInFlight raised across the hand-off so chunks are not
-		// mistaken for out-of-turn output.
-		slog.Info("acp: turn launched subagents; following up so their results reach the chat", "session_id", sid)
-		ferr := s.runPrompt(subagentWaitPrompt)
-		s.promptInFlight.Add(-1)
-		return ferr
 	}
 	slog.Debug("acp: session/prompt response", "session_id", sid, "response_len", len(res), "response", string(res), "ends_turn", last)
 
@@ -813,7 +795,6 @@ func (s *acpSession) runPrompt(prompt string) error {
 	// chunk racing in from the read loop is not mistaken for out-of-turn
 	// background output.
 	if last {
-		s.resetSubagentFollowUps()
 		s.emit(core.Event{
 			Type:      core.EventResult,
 			SessionID: sid,

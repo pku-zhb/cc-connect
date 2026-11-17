@@ -34,7 +34,6 @@ type Agent struct {
 	// session/new. Empty means "use whatever the agent selects by default".
 	mode            string
 	midTurnInput    string
-	subagentWait    bool
 	model           string
 	reasoningEffort string
 	usageBackend    usageBackend
@@ -108,11 +107,6 @@ func New(opts map[string]any) (core.Agent, error) {
 		return nil, err
 	}
 
-	subagentWait, err := normalizeSubagentWait(opts["subagent_wait"])
-	if err != nil {
-		return nil, err
-	}
-
 	model, _ := opts["model"].(string)
 	effort, _ := opts["reasoning_effort"].(string)
 	rawUsageBackend, _ := opts["usage_backend"].(string)
@@ -131,7 +125,6 @@ func New(opts map[string]any) (core.Agent, error) {
 		displayName:  displayName,
 		mode:         mode,
 		midTurnInput: midTurn,
-		subagentWait: subagentWait,
 		model:        model, reasoningEffort: effort,
 		usageBackend: usageBackend,
 	}, nil
@@ -239,9 +232,6 @@ func (a *Agent) WorkspaceAgentOptions() map[string]any {
 	if a.midTurnInput != "" {
 		opts["mid_turn_input"] = a.midTurnInput
 	}
-	if a.subagentWait {
-		opts["subagent_wait"] = true
-	}
 	if a.usageBackend != usageBackendNone {
 		opts["usage_backend"] = string(a.usageBackend)
 	}
@@ -280,7 +270,6 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	pendingEffort := a.reasoningEffort
 	pendingMode := a.mode
 	midTurn := a.midTurnInput
-	subagentWait := a.subagentWait
 	usageBackend := a.usageBackend
 	displayName := a.displayName
 	extra := append([]string(nil), a.extraEnv...)
@@ -296,7 +285,6 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 		authMethod:      authMethod,
 		initialMode:     pendingMode,
 		midTurnInput:    midTurn,
-		subagentWait:    subagentWait,
 		usageBackend:    usageBackend,
 		displayName:     displayName,
 		initialModel:    pendingModel, initialEffort: pendingEffort,
