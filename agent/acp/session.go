@@ -42,6 +42,7 @@ type acpSession struct {
 	// calls belonging to the current logical turn; activeTools holds tool
 	// calls still running.
 	midTurnInput string
+	authRetry    *authRetryState // 401 auto-retry (see auth_retry.go)
 	interjectMu  sync.Mutex
 	turnMu       sync.Mutex
 	turnCond     *sync.Cond
@@ -115,6 +116,7 @@ type acpSessionConfig struct {
 	initialEffort   string
 	initialMode     string // if non-empty, applied via session/set_mode after session/new
 	midTurnInput    string // normalized mid_turn_input mode
+	authRetry       authRetryConfig
 	usageBackend    usageBackend
 	displayName     string
 	callbacks       sessionCallbacks // may be nil
@@ -138,6 +140,7 @@ func newACPSession(ctx context.Context, cfg acpSessionConfig) (*acpSession, erro
 		accountUsageReady: make(chan struct{}),
 		callbacks:         cfg.callbacks,
 		midTurnInput:      cfg.midTurnInput,
+		authRetry:         &authRetryState{cfg: cfg.authRetry},
 		usageBackend:      cfg.usageBackend,
 		command:           cfg.command,
 		extraEnv:          append([]string(nil), cfg.extraEnv...),
@@ -519,6 +522,10 @@ func (s *acpSession) onNotification(method string, params json.RawMessage) {
 			ev.ToolName = toolName
 		}
 		if ev.Type == core.EventText && ev.Content != "" {
+			if s.promptInFlight.Load() > 0 && s.authRetry.hold(ev.Content) {
+				// 401 turn error: held back so runPrompt can retry once.
+				continue
+			}
 			hasVisible = true
 		}
 		s.emit(ev)
@@ -761,6 +768,7 @@ func (s *acpSession) Send(prompt string, messageID string, images []core.ImageAt
 		return nil
 	}
 
+	s.authRetry.reset() // a new user turn gets a fresh retry budget
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
 	return s.runPrompt(prompt)
@@ -778,6 +786,9 @@ func (s *acpSession) runPrompt(prompt string) error {
 	slog.Debug("acp: sending session/prompt", "session_id", sid, "prompt_len", len(prompt))
 	s.promptInFlight.Add(1)
 	res, err := s.tr.call(s.ctx, "session/prompt", params)
+	if err == nil {
+		res, err = s.maybeAutoRetry(sid, res)
+	}
 	last := s.finishPrompt()
 	if err != nil {
 		s.promptInFlight.Add(-1)
@@ -889,6 +900,9 @@ func (s *acpSession) CancelTurn() error {
 		return fmt.Errorf("acp: transport not available")
 	}
 	slog.Debug("acp: cancelling current turn", "session_id", sid)
+	if s.authRetry != nil {
+		s.authRetry.cancelGen.Add(1) // a pending 401 auto-retry must not outlive a user stop
+	}
 	return s.tr.sendNotification("session/cancel", map[string]any{
 		"sessionId": sid,
 	})

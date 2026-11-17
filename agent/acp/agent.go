@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/chenhg5/cc-connect/core"
 )
@@ -34,6 +35,7 @@ type Agent struct {
 	// session/new. Empty means "use whatever the agent selects by default".
 	mode            string
 	midTurnInput    string
+	authRetry       authRetryConfig
 	model           string
 	reasoningEffort string
 	usageBackend    usageBackend
@@ -125,6 +127,7 @@ func New(opts map[string]any) (core.Agent, error) {
 		displayName:  displayName,
 		mode:         mode,
 		midTurnInput: midTurn,
+		authRetry:    authRetryConfigFromOptions(opts),
 		model:        model, reasoningEffort: effort,
 		usageBackend: usageBackend,
 	}, nil
@@ -232,6 +235,11 @@ func (a *Agent) WorkspaceAgentOptions() map[string]any {
 	if a.midTurnInput != "" {
 		opts["mid_turn_input"] = a.midTurnInput
 	}
+	if a.authRetry.enabled {
+		opts["retry_unauthenticated"] = true
+		opts["retry_unauthenticated_delay_secs"] = int64(a.authRetry.delay / time.Second)
+		opts["retry_unauthenticated_prompt"] = a.authRetry.prompt
+	}
 	if a.usageBackend != usageBackendNone {
 		opts["usage_backend"] = string(a.usageBackend)
 	}
@@ -270,6 +278,7 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	pendingEffort := a.reasoningEffort
 	pendingMode := a.mode
 	midTurn := a.midTurnInput
+	authRetry := a.authRetry
 	usageBackend := a.usageBackend
 	displayName := a.displayName
 	extra := append([]string(nil), a.extraEnv...)
@@ -285,6 +294,7 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 		authMethod:      authMethod,
 		initialMode:     pendingMode,
 		midTurnInput:    midTurn,
+		authRetry:       authRetry,
 		usageBackend:    usageBackend,
 		displayName:     displayName,
 		initialModel:    pendingModel, initialEffort: pendingEffort,
