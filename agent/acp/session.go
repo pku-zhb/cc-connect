@@ -89,6 +89,8 @@ type acpSession struct {
 
 	// Replay updates restore cached controls but must never fill the live event queue.
 	replaying atomic.Bool
+	// passive relays agent-initiated turns (see passive_wakeup.go); nil when off.
+	passive *passiveState
 	// Muse supplies an explicit boundary for multi-chunk background answers.
 	explicitBackgroundCompletion atomic.Bool
 
@@ -115,6 +117,7 @@ type acpSessionConfig struct {
 	initialEffort   string
 	initialMode     string // if non-empty, applied via session/set_mode after session/new
 	midTurnInput    string // normalized mid_turn_input mode
+	passiveWakeup   passiveWakeupConfig
 	usageBackend    usageBackend
 	displayName     string
 	callbacks       sessionCallbacks // may be nil
@@ -138,6 +141,7 @@ func newACPSession(ctx context.Context, cfg acpSessionConfig) (*acpSession, erro
 		accountUsageReady: make(chan struct{}),
 		callbacks:         cfg.callbacks,
 		midTurnInput:      cfg.midTurnInput,
+		passive:           newPassiveState(cfg.passiveWakeup),
 		usageBackend:      cfg.usageBackend,
 		command:           cfg.command,
 		extraEnv:          append([]string(nil), cfg.extraEnv...),
@@ -209,6 +213,10 @@ func newACPSession(ctx context.Context, cfg acpSessionConfig) (*acpSession, erro
 		}
 	}
 
+	if s.passive != nil {
+		s.wg.Add(1)
+		go s.runPassiveWakeup()
+	}
 	return s, nil
 }
 
@@ -498,6 +506,9 @@ func (s *acpSession) onNotification(method string, params json.RawMessage) {
 		return
 	}
 	s.maybeAbsorbCurrentModeUpdate(params)
+	if s.passive.observe(params) {
+		return
+	}
 	if s.replaying.Load() {
 		return
 	}
@@ -744,6 +755,7 @@ func (s *acpSession) Send(prompt string, messageID string, images []core.ImageAt
 	if !s.alive.Load() {
 		return fmt.Errorf("acp: session closed")
 	}
+	defer s.passiveBeginSend()()
 
 	filePaths := core.SaveFilesToDisk(s.workDir, messageID, files)
 	prompt = core.AppendFileRefs(prompt, filePaths)
@@ -786,6 +798,7 @@ func (s *acpSession) runPrompt(prompt string) error {
 			return nil
 		}
 		s.emit(core.Event{Type: core.EventError, Error: err})
+		s.passiveArm()
 		return fmt.Errorf("acp: session/prompt: %w", err)
 	}
 	slog.Debug("acp: session/prompt response", "session_id", sid, "response_len", len(res), "response", string(res), "ends_turn", last)
@@ -802,6 +815,9 @@ func (s *acpSession) runPrompt(prompt string) error {
 		})
 	}
 	s.promptInFlight.Add(-1)
+	if last {
+		s.passiveArm()
+	}
 	return nil
 }
 
