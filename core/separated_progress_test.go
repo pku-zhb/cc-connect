@@ -15,8 +15,13 @@ func TestSeparatedProgress_VisibilityAndFinalBoundary(t *testing.T) {
 			t.Run(fmt.Sprintf("thinking=%v/tools=%v", thinking, tools), func(t *testing.T) {
 				var s separatedProgress
 				display := DisplayCfg{ThinkingMessages: thinking, ToolMessages: tools}
+				var posted []string
 				for _, e := range []Event{{Type: EventText, Content: "Investigating"}, {Type: EventToolUse, ToolName: "Search", ToolInput: "query"}, {Type: EventToolResult, ToolName: "Search", ToolResult: "Found"}, {Type: EventThinking, Content: "Checking"}, {Type: EventText, Content: "Final "}, {Type: EventText, Content: "answer"}} {
 					s.observe(e, display)
+					posted = append(posted, s.takeMessages()...)
+				}
+				if len(posted) != 1 || posted[0] != "Investigating" {
+					t.Fatalf("interim text must be its own message: %q", posted)
 				}
 				if got := s.answer(""); got != "Final answer" {
 					t.Fatalf("final contaminated: %q", got)
@@ -25,11 +30,107 @@ func TestSeparatedProgress_VisibilityAndFinalBoundary(t *testing.T) {
 					t.Fatal("result lost priority")
 				}
 				p := s.render()
-				if strings.Contains(p, "Investigating") != thinking || strings.Contains(p, "Checking") != thinking || strings.Contains(p, "Search") != tools || strings.Contains(p, "Found") != tools || strings.Contains(p, "Final answer") {
+				// Agent text never appears in progress; only thinking and tools do.
+				if strings.Contains(p, "Investigating") || strings.Contains(p, "Final") || strings.Contains(p, "Checking") != thinking || strings.Contains(p, "Search") != tools || strings.Contains(p, "Found") != tools {
 					t.Fatalf("visibility mismatch: %q", p)
 				}
 			})
 		}
+	}
+}
+
+// collect runs events through observe and returns the messages posted along
+// the way plus the final answer, mirroring what the engine does.
+func collect(events []Event, display DisplayCfg) (posted []string, final string, progress string) {
+	var s separatedProgress
+	for _, e := range events {
+		s.observe(e, display)
+		posted = append(posted, s.takeMessages()...)
+	}
+	final = s.answer("")
+	return posted, final, s.render()
+}
+
+func TestSeparatedProgress_TextToolTextAreSeparateMessages(t *testing.T) {
+	posted, final, progress := collect([]Event{
+		{Type: EventText, Content: "I will look at "},
+		{Type: EventText, Content: "the file."},
+		{Type: EventToolUse, ToolName: "Read"},
+		{Type: EventToolResult, ToolName: "Read", ToolResult: "ok"},
+		{Type: EventText, Content: "Done."},
+	}, DisplayCfg{ThinkingMessages: true})
+	if len(posted) != 1 || posted[0] != "I will look at the file." {
+		t.Fatalf("posted=%q", posted)
+	}
+	if final != "Done." {
+		t.Fatalf("final=%q", final)
+	}
+	if progress != "" {
+		t.Fatalf("progress must hold no agent text: %q", progress)
+	}
+}
+
+// The ib-deck case: a long report followed by a background wake-up that
+// starts with thinking and a short correction. The report must be its own
+// message, not a progress line, and the correction is the final reply.
+func TestSeparatedProgress_TextThinkingTextKeepsReportAsMessage(t *testing.T) {
+	report := "# Report\n\nLong user-facing answer."
+	posted, final, progress := collect([]Event{
+		{Type: EventThinking, Content: "Reading sources"},
+		{Type: EventText, Content: report},
+		{Type: EventThinking, Content: "Background check finished"},
+		{Type: EventText, Content: "Correction: one detail changes."},
+	}, DisplayCfg{ThinkingMessages: true})
+	if len(posted) != 1 || posted[0] != report {
+		t.Fatalf("report must be posted as its own message: %q", posted)
+	}
+	if final != "Correction: one detail changes." {
+		t.Fatalf("final=%q", final)
+	}
+	if strings.Contains(progress, "Report") || strings.Contains(progress, "Correction") {
+		t.Fatalf("agent text leaked into progress: %q", progress)
+	}
+	if want := "💭 Reading sources\n💭 Background check finished"; progress != want {
+		t.Fatalf("progress=%q want=%q", progress, want)
+	}
+}
+
+func TestSeparatedProgress_SingleFinalTextIsOnlyTheFinalReply(t *testing.T) {
+	posted, final, progress := collect([]Event{
+		{Type: EventThinking, Content: "Thinking"},
+		{Type: EventText, Content: "Just the answer."},
+	}, DisplayCfg{ThinkingMessages: true})
+	if len(posted) != 0 || final != "Just the answer." || progress != "💭 Thinking" {
+		t.Fatalf("posted=%q final=%q progress=%q", posted, final, progress)
+	}
+}
+
+func TestSeparatedProgress_BlankThinkingDoesNotSplitTextRun(t *testing.T) {
+	posted, final, _ := collect([]Event{
+		{Type: EventText, Content: "Part one, "},
+		{Type: EventThinking, Content: "  "},
+		{Type: EventText, Content: "part two."},
+	}, DisplayCfg{ThinkingMessages: true})
+	if len(posted) != 0 || final != "Part one, part two." {
+		t.Fatalf("posted=%q final=%q", posted, final)
+	}
+}
+
+func TestSeparatedProgress_TurnEndingAfterToolHasNoDuplicateFinal(t *testing.T) {
+	var s separatedProgress
+	display := DisplayCfg{ThinkingMessages: true}
+	s.observe(Event{Type: EventText, Content: "Working on it."}, display)
+	s.observe(Event{Type: EventToolUse, ToolName: "Bash"}, display)
+	if got := s.takeMessages(); len(got) != 1 || got[0] != "Working on it." {
+		t.Fatalf("posted=%q", got)
+	}
+	// Draining twice never returns the same run again, and the already-posted
+	// run is not the final answer.
+	if got := s.takeMessages(); len(got) != 0 {
+		t.Fatalf("run delivered twice: %q", got)
+	}
+	if got := s.answer(""); strings.TrimSpace(got) != "" {
+		t.Fatalf("posted run repeated as final: %q", got)
 	}
 }
 
@@ -71,16 +172,14 @@ func TestSeparatedDelivery_EngineSendsFinalWithoutProgressContamination(t *testi
 			e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
 			e.SetDisplayConfig(DisplayCfg{Mode: "quiet", ThinkingMessages: true, ToolMessages: true})
 			session := e.sessions.GetOrCreateActive("test:thread")
-			events := make(chan Event, 8)
 			as := newControllableSession("test-agent")
-			events = as.events
 			state := &interactiveState{agentSession: as, agent: agent, platform: p, replyCtx: "ctx"}
 			e.interactiveStates["test:thread"] = state
-			events <- Event{Type: EventText, Content: "Investigating"}
-			events <- Event{Type: EventToolUse, ToolName: "Search", ToolInput: "query"}
-			events <- Event{Type: EventToolResult, ToolName: "Search", ToolResult: "Found"}
-			events <- Event{Type: EventText, Content: "Final answer"}
-			events <- Event{Type: EventResult, Content: result, Done: true}
+			as.events <- Event{Type: EventText, Content: "Investigating"}
+			as.events <- Event{Type: EventToolUse, ToolName: "Search", ToolInput: "query"}
+			as.events <- Event{Type: EventToolResult, ToolName: "Search", ToolResult: "Found"}
+			as.events <- Event{Type: EventText, Content: "Final answer"}
+			as.events <- Event{Type: EventResult, Content: result, Done: true}
 			e.processInteractiveEvents(state, session, e.sessions, "test:thread", "msg", time.Now(), nil, nil, "ctx", 0)
 			want := result
 			if result == "" {
@@ -92,64 +191,84 @@ func TestSeparatedDelivery_EngineSendsFinalWithoutProgressContamination(t *testi
 			if card.answer != want {
 				t.Fatalf("answer=%q want=%q", card.answer, want)
 			}
-			if !strings.Contains(card.progress, "Investigating") || !strings.Contains(card.progress, "Found") || strings.Contains(card.progress, "Final answer") {
+			if strings.Contains(card.progress, "Investigating") || !strings.Contains(card.progress, "Found") || strings.Contains(card.progress, "Final answer") {
 				t.Fatalf("bad progress %q", card.progress)
+			}
+			// The interim run is its own message, delivered exactly once.
+			if sent := p.getSent(); len(sent) != 1 || sent[0] != "Investigating" {
+				t.Fatalf("interim message sent=%q", sent)
 			}
 		})
 	}
 }
 
-// ProcessMessages is the Grok/Cursor display mode the user asked for:
-// the progress message collects only the agent's user-facing interim
-// narration (process), one prefixed entry per segment, while thinking
-// and tool events stay hidden and merely mark segment boundaries.
-func TestSeparatedProgress_ProcessMessagesShowsNarrationOnly(t *testing.T) {
-	var s separatedProgress
-	display := DisplayCfg{ThinkingMessages: false, ToolMessages: false, ProcessMessages: true}
-	for _, e := range []Event{
-		{Type: EventThinking, Content: "Secret reasoning"},
-		{Type: EventText, Content: "First step"},
-		{Type: EventToolUse, ToolName: "Bash", ToolInput: "ls"},
-		{Type: EventThinking, Content: "More secret reasoning"},
-		{Type: EventText, Content: "Second step\nwith detail"},
-		{Type: EventToolUse, ToolName: "Bash", ToolInput: "cat"},
-		{Type: EventText, Content: "Final answer"},
-	} {
-		s.observe(e, display)
-	}
-	want := "💭 First step\n💭 Second step\n💭 with detail"
-	if got := s.render(); got != want {
-		t.Fatalf("progress=%q want=%q", got, want)
-	}
-	if got := s.answer(""); got != "Final answer" {
-		t.Fatalf("final=%q want last narration segment", got)
-	}
-}
-
-// Engine-level check of process mode with a separated card: interim
-// narration lands in the progress message with the process prefix, the
-// final segment is delivered as an independent answer.
-func TestSeparatedDelivery_ProcessModeProgressAndFinal(t *testing.T) {
+// The 19:42 ib-deck case end to end: report, then a wake-up thought and a
+// short correction. Both reach Slack as messages; nothing is duplicated and
+// the report never lands in the progress card.
+func TestSeparatedDelivery_ReportThenWakeCorrectionNoDuplicates(t *testing.T) {
 	card := &separatedRecordingCard{}
 	p := &separatedRecordingPlatform{stubPlatformEngine: stubPlatformEngine{n: "separated"}, card: card}
 	agent := &stubAgent{}
 	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
-	e.SetDisplayConfig(DisplayCfg{Mode: "full", ThinkingMessages: false, ToolMessages: false, ProcessMessages: true})
+	e.SetDisplayConfig(DisplayCfg{Mode: "full", ThinkingMessages: true})
 	session := e.sessions.GetOrCreateActive("test:thread")
 	as := newControllableSession("test-agent")
 	state := &interactiveState{agentSession: as, agent: agent, platform: p, replyCtx: "ctx"}
 	e.interactiveStates["test:thread"] = state
-	as.events <- Event{Type: EventThinking, Content: "Secret reasoning"}
-	as.events <- Event{Type: EventText, Content: "Step one"}
-	as.events <- Event{Type: EventToolUse, ToolName: "Bash", ToolInput: "ls"}
-	as.events <- Event{Type: EventText, Content: "Done"}
+	as.events <- Event{Type: EventThinking, Content: "Reading sources"}
+	as.events <- Event{Type: EventText, Content: "Meanwhile, read the core source."}
+	as.events <- Event{Type: EventToolUse, ToolName: "Read"}
+	as.events <- Event{Type: EventText, Content: "FULL REPORT"}
+	as.events <- Event{Type: EventThinking, Content: "Background task finished"}
+	as.events <- Event{Type: EventText, Content: "Correction"}
 	as.events <- Event{Type: EventResult, Done: true}
 	e.processInteractiveEvents(state, session, e.sessions, "test:thread", "msg", time.Now(), nil, nil, "ctx", 0)
-	if card.progress != "💭 Step one" {
-		t.Fatalf("progress=%q want process entries only", card.progress)
+	if sent := p.getSent(); len(sent) != 2 || sent[0] != "Meanwhile, read the core source." || sent[1] != "FULL REPORT" {
+		t.Fatalf("interim messages=%q", sent)
 	}
-	if card.answer != "Done" {
-		t.Fatalf("answer=%q want final segment", card.answer)
+	if card.answer != "Correction" {
+		t.Fatalf("final=%q", card.answer)
+	}
+	if strings.Contains(card.progress, "REPORT") || strings.Contains(card.progress, "Meanwhile") || !strings.Contains(card.progress, "Reading sources") {
+		t.Fatalf("progress=%q", card.progress)
+	}
+}
+
+// A turn that ends right after a tool call has no trailing text: the last
+// posted run must not be sent again as the final reply.
+func TestSeparatedDelivery_NoDuplicateWhenTurnEndsAfterTool(t *testing.T) {
+	card := &separatedRecordingCard{}
+	p := &separatedRecordingPlatform{stubPlatformEngine: stubPlatformEngine{n: "separated"}, card: card}
+	agent := &stubAgent{}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+	e.SetDisplayConfig(DisplayCfg{Mode: "full", ThinkingMessages: true})
+	session := e.sessions.GetOrCreateActive("test:thread")
+	as := newControllableSession("test-agent")
+	state := &interactiveState{agentSession: as, agent: agent, platform: p, replyCtx: "ctx"}
+	e.interactiveStates["test:thread"] = state
+	as.events <- Event{Type: EventText, Content: "Only message"}
+	as.events <- Event{Type: EventToolUse, ToolName: "Bash"}
+	as.events <- Event{Type: EventResult, Done: true}
+	e.processInteractiveEvents(state, session, e.sessions, "test:thread", "msg", time.Now(), nil, nil, "ctx", 0)
+	if sent := p.getSent(); len(sent) != 1 || sent[0] != "Only message" {
+		t.Fatalf("sent=%q", sent)
+	}
+	if card.answer != "" {
+		t.Fatalf("posted run repeated as final: %q", card.answer)
+	}
+}
+
+// Process mode keeps thinking and tool entries out of progress; agent text is
+// still delivered as messages.
+func TestSeparatedProgress_ProcessModeHidesThinkingAndTools(t *testing.T) {
+	posted, final, progress := collect([]Event{
+		{Type: EventThinking, Content: "Secret reasoning"},
+		{Type: EventText, Content: "First step"},
+		{Type: EventToolUse, ToolName: "Bash", ToolInput: "ls"},
+		{Type: EventText, Content: "Final answer"},
+	}, DisplayCfg{ThinkingMessages: true, ToolMessages: true, ProcessMessages: true})
+	if len(posted) != 1 || posted[0] != "First step" || final != "Final answer" || progress != "" {
+		t.Fatalf("posted=%q final=%q progress=%q", posted, final, progress)
 	}
 }
 
@@ -263,5 +382,45 @@ func TestSeparatedProgress_TrimsLeadingNewlinesOnThoughtChunks(t *testing.T) {
 	want := "💭 Checking the vault.\n💭 Examining the bounding box coordinates.\n💭 The article's author and date metadata confirm it."
 	if got := s.render(); got != want {
 		t.Fatalf("progress=%q want=%q", got, want)
+	}
+}
+
+// Background-wake output (the unsolicited reader) follows the same rule: a
+// thinking or tool event closes the text run, each run is posted once as its
+// own message, and the run open at EventResult is not sent a second time.
+func TestUnsolicitedReader_TextRunsAreSeparateMessagesWithoutDuplicates(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	sess := newControllableSession("unsol-runs")
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	defer e.Stop()
+	session := e.sessions.GetOrCreateActive("test:ch1:u1")
+	state := &interactiveState{agentSession: sess, platform: p, replyCtx: "ctx"}
+	iKey := "test:ch1:u1"
+	e.interactiveMu.Lock()
+	e.interactiveStates[iKey] = state
+	e.interactiveMu.Unlock()
+	e.startUnsolicitedReader(state, session, e.sessions, iKey, "")
+	defer e.stopUnsolicitedReader(state)
+
+	sess.events <- Event{Type: EventThinking, Content: "Woken by a background task"}
+	sess.events <- Event{Type: EventText, Content: "Checking "}
+	sess.events <- Event{Type: EventText, Content: "the result."}
+	sess.events <- Event{Type: EventToolUse, ToolName: "Read"}
+	sess.events <- Event{Type: EventText, Content: "FULL REPORT"}
+	sess.events <- Event{Type: EventThinking, Content: "One more check"}
+	sess.events <- Event{Type: EventText, Content: "Correction"}
+	sess.events <- Event{Type: EventResult, Done: true}
+
+	sent := waitForPlatformSend(p, 3, 5*time.Second)
+	time.Sleep(100 * time.Millisecond)
+	sent = p.getSent()
+	want := []string{"Checking the result.", "FULL REPORT", "Correction"}
+	if len(sent) != len(want) {
+		t.Fatalf("sent=%q want=%q", sent, want)
+	}
+	for i := range want {
+		if sent[i] != want[i] {
+			t.Fatalf("sent=%q want=%q", sent, want)
+		}
 	}
 }

@@ -17,8 +17,18 @@ type SeparatedStreamingCard interface {
 	StopProgress(context.Context, bool)
 }
 
+// separatedProgress routes a turn's events by kind:
+//
+//   - EventText (the agent's user-facing speech) is never shown in the progress
+//     message. Contiguous text chunks form one run; a run ends at the next
+//     thinking, tool or permission event and is then queued in outbox, to be
+//     posted as its own message (see takeMessages). The run still open at turn
+//     end is the final answer (see answer).
+//   - EventThinking and tool events are the only things rendered in progress.
 type separatedProgress struct {
-	pending       strings.Builder
+	pending       strings.Builder // current open text run
+	outbox        []string        // closed text runs waiting to be posted
+	posted        bool            // set by the engine once a run was delivered
 	entries       []string
 	thinkingDelta bool
 	thinkingID    string
@@ -40,39 +50,22 @@ func (s *separatedProgress) render() string {
 	return normalizeProgress(strings.Join(s.entries, "\n"))
 }
 
-func (s *separatedProgress) promote(show bool) {
-	if show && strings.TrimSpace(s.pending.String()) != "" {
-		s.append("💭 " + strings.TrimSpace(truncateIf(s.pending.String(), 3500)))
-	}
+// closeRun ends the open text run, queueing it for delivery as its own
+// message. Blank runs are dropped.
+func (s *separatedProgress) closeRun() {
+	text := s.pending.String()
 	s.pending.Reset()
+	if strings.TrimSpace(text) == "" {
+		return
+	}
+	s.outbox = append(s.outbox, text)
 }
 
-// processEntry renders one interim narration segment in process mode.
-// Every line carries the same 💭 prefix the other agents' progress
-// entries use, so all bots present process the same way.
-func processEntry(text string) string {
-	lines := strings.Split(strings.TrimSpace(text), "\n")
-	out := make([]string, 0, len(lines))
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		out = append(out, "💭 "+line)
-	}
-	return strings.Join(out, "\n")
-}
-
-// promoteProcess moves buffered narration into the progress entries in
-// process mode. Unlike promote it is not gated on ThinkingMessages:
-// hiding thinking must not hide the user's process feed. The pending
-// segment is only promoted once a later event proves it is not the
-// final answer; the last segment stays pending for answer().
-func (s *separatedProgress) promoteProcess() {
-	if strings.TrimSpace(s.pending.String()) != "" {
-		s.append(processEntry(truncateIf(s.pending.String(), 3500)))
-	}
-	s.pending.Reset()
+// takeMessages returns the text runs closed since the last call, oldest first.
+func (s *separatedProgress) takeMessages() []string {
+	out := s.outbox
+	s.outbox = nil
+	return out
 }
 
 // Summary parts arrive separated by blank lines, sometimes across ACP chunks.
@@ -194,6 +187,10 @@ func (s *separatedProgress) observe(event Event, display DisplayCfg) bool {
 	if event.Type != EventThinking {
 		s.thinkingDelta = false
 	}
+	// Process mode keeps thinking and tool entries out of progress; text is
+	// always delivered as messages.
+	showThinking := display.ThinkingMessages && !display.ProcessMessages
+	showTools := display.ToolMessages && !display.ProcessMessages
 	switch event.Type {
 	case EventHookRejected:
 		s.pending.Reset()
@@ -207,16 +204,8 @@ func (s *separatedProgress) observe(event Event, display DisplayCfg) bool {
 		if (!continuation && strings.TrimSpace(event.Content) == "") || event.Content == "" || (!delta && isEllipsisOnly(event.Content)) {
 			return true
 		}
-		if display.ProcessMessages {
-			// Process mode: thinking itself never reaches the progress
-			// message; its arrival only confirms the pending narration
-			// segment is interim, so promote that instead.
-			s.promoteProcess()
-			s.thinkingDelta = false
-			return true
-		}
-		s.promote(display.ThinkingMessages)
-		if display.ThinkingMessages {
+		s.closeRun()
+		if showThinking {
 			limit := 3500
 			if display.ThinkingMaxLen > 0 && display.ThinkingMaxLen < limit {
 				limit = display.ThinkingMaxLen
@@ -241,27 +230,18 @@ func (s *separatedProgress) observe(event Event, display DisplayCfg) bool {
 				s.append(text)
 			}
 		}
-		s.thinkingDelta = delta && display.ThinkingMessages
+		s.thinkingDelta = delta && showThinking
 		s.thinkingID = id
 		return true
 	case EventToolUse:
-		if display.ProcessMessages {
-			// A tool call after a narration segment proves the segment
-			// was a preface, not the final answer: promote it as process.
-			s.promoteProcess()
-			return true
-		}
-		s.promote(display.ThinkingMessages)
-		if display.ToolMessages {
+		s.closeRun()
+		if showTools {
 			s.append(fmt.Sprintf("🔧 **%s**\n%s", event.ToolName, truncateIf(event.ToolInput, display.ToolMaxLen)))
 		}
 		return true
 	case EventToolResult:
-		if display.ProcessMessages {
-			s.promoteProcess()
-			return true
-		}
-		if display.ToolMessages {
+		s.closeRun()
+		if showTools {
 			text := event.ToolResult
 			if text == "" {
 				text = event.Content
@@ -272,14 +252,15 @@ func (s *separatedProgress) observe(event Event, display DisplayCfg) bool {
 		}
 		return true
 	case EventPermissionRequest:
-		if display.ProcessMessages {
-			s.promoteProcess()
-		} else {
-			s.promote(display.ThinkingMessages)
-		}
+		s.closeRun()
 	}
 	return false
 }
+
+// answer returns the final reply for the turn: an explicit non-blank result
+// when the agent provides one, otherwise the text run still open at turn end.
+// Runs closed earlier were already posted via takeMessages and are never
+// returned again, so nothing is delivered twice.
 func (s *separatedProgress) answer(result string) string {
 	if strings.TrimSpace(result) != "" {
 		return result

@@ -5122,8 +5122,27 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 		}
 	}()
 
-	var textParts []string
+	var textParts []string // current open text run
 	var toolsUsed []string
+	var sentRuns []string // closed runs already posted this unsolicited turn
+
+	// closeRun posts the open text run as its own message once a thinking or
+	// tool event shows the agent moved on. The run still open at EventResult
+	// is posted there instead, so nothing is sent twice.
+	closeRun := func(p Platform, replyCtx any) {
+		run := strings.Join(textParts, "")
+		textParts = nil
+		if strings.TrimSpace(run) == "" {
+			return
+		}
+		sentRuns = append(sentRuns, run)
+		if p == nil || isSilentReply(strings.TrimSpace(run)) {
+			return
+		}
+		for _, chunk := range SplitMessageCodeFenceAware(run, maxPlatformMessageLen) {
+			e.send(p, replyCtx, chunk)
+		}
+	}
 
 	// flushPartial relays text already accumulated for an unsolicited turn
 	// that will not reach its EventResult through this reader (a new
@@ -5235,7 +5254,13 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 					textParts = append(textParts, event.Content)
 				}
 
+			case EventThinking:
+				if strings.TrimSpace(event.Content) != "" {
+					closeRun(p, replyCtx)
+				}
+
 			case EventToolUse:
+				closeRun(p, replyCtx)
 				// Record tool name so we can log or surface context if the
 				// channel closes before a clean EventResult. Output is
 				// delivered via EventResult; we intentionally do not relay
@@ -5248,6 +5273,7 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 					"tool", event.ToolName)
 
 			case EventToolResult:
+				closeRun(p, replyCtx)
 				slog.Debug("unsolicited tool result",
 					"session", sessionKey,
 					"status", event.ToolStatus)
@@ -5283,11 +5309,16 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 				// fires, flushed chunks may arrive after or interleave with
 				// the next foreground turn's reply (delivery is still
 				// guaranteed; only ordering degrades).
-				session.AddHistory("assistant", fullResponse)
+				historyParts := sentRuns
+				if strings.TrimSpace(fullResponse) != "" {
+					historyParts = append(historyParts, fullResponse)
+				}
+				session.AddHistory("assistant", strings.Join(historyParts, "\n\n"))
 				sessions.Save()
 
 				// Reset for potential subsequent unsolicited turn.
 				textParts = nil
+				sentRuns = nil
 				toolsUsed = nil
 				turnActive = false
 				if workspaceDir != "" && e.workspacePool != nil {
@@ -5677,6 +5708,20 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 		if card, ok := streamCard.(SeparatedStreamingCard); ok {
 			handled := separated.observe(event, e.display)
+			// Every closed text run is the agent speaking to the user: post it
+			// as its own message, in order, before touching progress.
+			for _, run := range separated.takeMessages() {
+				separated.posted = true
+				if isSilentReply(strings.TrimSpace(run)) {
+					continue
+				}
+				if e.display.HideAgentFooter {
+					run = stripAgentFooterLines(run)
+				}
+				for _, chunk := range SplitMessageCodeFenceAware(run, maxPlatformMessageLen) {
+					sendWorkspace(p, replyCtx, chunk)
+				}
+			}
 			if handled || event.Type == EventPermissionRequest {
 				_ = card.UpdateProgress(e.ctx, separated.render())
 			}
@@ -6273,7 +6318,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			} else if !separateFinal && fullResponse == "" && len(textParts) > 0 {
 				fullResponse = strings.Join(textParts, "")
 			}
-			if fullResponse == "" {
+			// A turn that ended after a tool call, with every text run already
+			// posted as its own message, has no final reply left to send.
+			finalAlreadyPosted := separateFinal && separated.posted && strings.TrimSpace(fullResponse) == ""
+			if fullResponse == "" && !finalAlreadyPosted {
 				fullResponse = e.i18n.T(MsgEmptyResponse)
 			}
 
@@ -6471,7 +6519,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			if card, ok := streamCard.(SeparatedStreamingCard); ok {
 				sp.finish("", "")
 				answer := fullResponse
-				if isSilent {
+				if isSilent || finalAlreadyPosted {
 					answer = ""
 				}
 				if err := card.FinalizeAnswer(e.ctx, separated.render(), answer); err != nil {

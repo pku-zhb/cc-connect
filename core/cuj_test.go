@@ -2724,7 +2724,8 @@ func TestCUJ_H5_WorkspaceSkillDiscoveryAndInvocation(t *testing.T) {
 }
 
 // Three successive prompts in one thread must each receive a fresh final
-// answer; tool-boundary prose stays in that turn's shared progress card.
+// answer; tool-boundary prose is posted as its own message, never inside the
+// shared progress card.
 func TestCUJ_I12_SeparatedProgressAndIndependentFinals(t *testing.T) {
 	for _, thinking := range []bool{false, true} {
 		for _, tools := range []bool{false, true} {
@@ -2760,17 +2761,20 @@ func TestCUJ_I12_SeparatedProgressAndIndependentFinals(t *testing.T) {
 						}
 						time.Sleep(5 * time.Millisecond)
 					}
-					count := 0
+					count, interim := 0, 0
 					for _, s := range p.getSent() {
 						if s == "FINAL: "+final {
 							count++
 						}
-						if strings.HasPrefix(s, "PROGRESS:") && strings.Contains(s, final) {
-							t.Fatalf("final repeated in progress: %q", s)
+						if s == fmt.Sprintf("Investigating %d", turn) {
+							interim++
+						}
+						if strings.HasPrefix(s, "PROGRESS:") && (strings.Contains(s, final) || strings.Contains(s, "Investigating")) {
+							t.Fatalf("answer text leaked into progress: %q", s)
 						}
 					}
-					if count != 1 {
-						t.Fatalf("final %d delivered %d times: %v", turn, count, p.getSent())
+					if count != 1 || interim != 1 {
+						t.Fatalf("turn %d: final delivered %d times, interim message %d times: %v", turn, count, interim, p.getSent())
 					}
 					time.Sleep(20 * time.Millisecond)
 				}
@@ -2780,7 +2784,7 @@ func TestCUJ_I12_SeparatedProgressAndIndependentFinals(t *testing.T) {
 						progress += s
 					}
 				}
-				if strings.Contains(progress, "Investigating") != thinking || strings.Contains(progress, "Search") != tools {
+				if strings.Contains(progress, "Investigating") || strings.Contains(progress, "Search") != tools {
 					t.Fatalf("independent flags violated: %q", progress)
 				}
 			})
