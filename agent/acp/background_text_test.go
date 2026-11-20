@@ -13,6 +13,7 @@ import (
 // instead of dropping it as stale at the next turn.
 func TestSession_OutOfTurnTextGetsSyntheticResult(t *testing.T) {
 	s, wResp, _ := newTestSession(t, nil)
+	s.bg.quiet = 40 * time.Millisecond
 
 	go func() {
 		_, _ = wResp.Write([]byte(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"test-session-id","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Compaction completed."}}}}` + "\n"))

@@ -88,6 +88,11 @@ type acpSession struct {
 	// to the platform instead of buffering them until the next turn.
 	promptInFlight atomic.Int32
 
+	// Out-of-turn (wake-up) output is closed with one synthetic EventResult
+	// once the stream has been quiet for bgQuiet, so a reply that arrives as
+	// many chunks becomes a single message. See background_quiet.go.
+	bg bgQuietState
+
 	// Replay updates restore cached controls but must never fill the live event queue.
 	replaying atomic.Bool
 	// Muse supplies an explicit boundary for multi-chunk background answers.
@@ -530,13 +535,14 @@ func (s *acpSession) onNotification(method string, params json.RawMessage) {
 		}
 		s.emit(ev)
 	}
-	// Out-of-turn text (background work reporting after its turn ended —
-	// e.g. kimi acp's "Compaction completed" chunk) would otherwise sit in
-	// the events buffer until the next foreground turn drains and drops it
-	// as stale. Close it with a synthetic result so the unsolicited reader
-	// relays it immediately.
-	if hasVisible && s.promptInFlight.Load() == 0 && !s.explicitBackgroundCompletion.Load() {
-		s.emit(core.Event{Type: core.EventResult, SessionID: sid, Done: true})
+	// Out-of-turn output (background work reporting after its turn ended —
+	// e.g. kimi acp's "Compaction completed" chunk, or an agy wake-up reply
+	// streamed as dozens of small chunks) would otherwise sit in the events
+	// buffer until the next foreground turn drains and drops it as stale.
+	// Close it with ONE synthetic result after the stream goes quiet so the
+	// unsolicited reader relays the whole reply as a single message.
+	if s.promptInFlight.Load() == 0 && !s.explicitBackgroundCompletion.Load() {
+		s.bgNoteUpdate(sid, hasVisible)
 	}
 }
 
@@ -784,6 +790,9 @@ func (s *acpSession) runPrompt(prompt string) error {
 	}
 
 	slog.Debug("acp: sending session/prompt", "session_id", sid, "prompt_len", len(prompt))
+	// A foreground prompt takes over the event stream: drop any pending
+	// wake-up flush (the engine's flushPartial already relayed its text).
+	s.bgCancel()
 	s.promptInFlight.Add(1)
 	res, err := s.tr.call(s.ctx, "session/prompt", params)
 	if err == nil {
@@ -915,6 +924,7 @@ func (s *acpSession) Alive() bool {
 func (s *acpSession) Close() error {
 	s.alive.Store(false)
 	s.cancel()
+	s.bgClose()
 	s.turnMu.Lock()
 	s.turnCond.Broadcast()
 	s.turnMu.Unlock()
